@@ -1,4 +1,7 @@
+# gofile uploader
+# pip install requests requests-toolbelt tqdm colorama PySocks pymediainfo cryptography
 import argparse
+import base64
 import sys
 import requests
 import os
@@ -6,12 +9,17 @@ import time
 import tempfile
 import json
 import hashlib
+import re
+import zlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from queue import Queue
 import threading
 from requests_toolbelt.multipart.encoder import MultipartEncoder, MultipartEncoderMonitor
 from tqdm import tqdm
 from colorama import init, Fore, Style
+
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from pymediainfo import MediaInfo
 
 init()
 
@@ -25,6 +33,103 @@ def format_size(size_bytes):
     while index < len(units) - 1 and size_bytes >= 1024 ** (index + 1):
         index += 1
     return f"{size_bytes >> (10 * index)}{units[index]}"
+
+
+MEDIAINFO_EXPIRES = ('5min', '10min', '1hour', '1day', '1week', '1month', '1year', 'never')
+PRIVATEBIN_INSTANCES = ('https://enjoys.rocks/', 'https://p.bittenbyt.es/',
+                        'https://privatebin.oxidizer.de/', 'https://pb.jaska.cc/')
+
+
+def base58_encode(data):
+    """Base58 (Bitcoin alphabet) encode the paste key for the URL fragment."""
+    alphabet = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
+    number = int.from_bytes(data, 'big')
+    digits = ''
+    while number:
+        number, remainder = divmod(number, 58)
+        digits = alphabet[remainder] + digits
+    for byte in data:
+        if byte:
+            break
+        digits = alphabet[0] + digits
+    return digits
+
+
+def compact_json(obj):
+    """Compact JSON, byte-equivalent of the PrivateBin JS JSON.stringify."""
+    return json.dumps(obj, separators=(',', ':')).encode()
+
+
+def try_create_paste(server, text, expire, proxies):
+    """Create a v2 paste on one instance; return its URL or None on any failure."""
+    try:
+        page = requests.get(server, timeout=20, proxies=proxies)
+        select = re.search(r'id="pasteExpiration".*?</select>', page.text, re.S)
+        options = re.findall(r'<option value="([^"]+)"', select.group(0)) if select else list(MEDIAINFO_EXPIRES)
+        if expire not in options:
+            expire = '1month' if '1month' in options else options[0]
+        key = os.urandom(32)
+        salt = os.urandom(8)
+        derived = hashlib.pbkdf2_hmac('sha256', key, salt, 100000)
+        iv = os.urandom(16)
+        adata = [[base64.b64encode(iv).decode(), base64.b64encode(salt).decode(),
+                  100000, 256, 128, 'aes', 'gcm', 'zlib'], 'plaintext', 0, 0]
+        deflate = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+        blob = deflate.compress(compact_json({'paste': text})) + deflate.flush()
+        ciphertext = AESGCM(derived).encrypt(iv, blob, compact_json(adata))
+        payload = {'v': 2, 'adata': adata,
+                   'ct': base64.b64encode(ciphertext).decode(), 'meta': {'expire': expire}}
+        response = requests.post(server, data=compact_json(payload), timeout=30,
+                                 proxies=proxies, headers={'X-Requested-With': 'JSONHttpRequest'})
+        result = response.json()
+        if result.get('status') != 0:
+            tqdm.write(f"{Fore.RED}[!] privatebin error on {server}: {result.get('message')}{Style.RESET_ALL}")
+            return None
+        return f"{server}?{result['id']}#{base58_encode(key)}"
+    except (requests.RequestException, ValueError, KeyError) as e:
+        tqdm.write(f"{Fore.YELLOW}[!] privatebin {server} unreachable: {e}{Style.RESET_ALL}")
+        return None
+
+
+def create_paste(text, expire, proxies):
+    """Upload the paste to the first working PrivateBin instance; return the URL or None."""
+    for server in PRIVATEBIN_INSTANCES:
+        url = try_create_paste(server, text, expire, proxies)
+        if url:
+            return url
+    return None
+
+
+def attach_mediainfo(result, expire, proxies):
+    """Upload the file's mediainfo report to PrivateBin and store the link in the result."""
+    tqdm.write(f"{Fore.CYAN}[>] uploading mediainfo: {result['filename']}{Style.RESET_ALL}")
+    try:
+        report = MediaInfo.parse(result['path'], output='TEXT')
+    except Exception as e:
+        # unreadable file or missing mediainfo library: skip the mediainfo link for this file
+        tqdm.write(f"{Fore.RED}[!] mediainfo error: {e}{Style.RESET_ALL}")
+        return
+    # strip local paths to avoid leaking folder names of the uploader
+    report = report.replace(os.path.abspath(result['path']), os.path.basename(result['path']))
+    report = report.replace(result['path'], os.path.basename(result['path']))
+    report = re.sub(r'^Folder name\s*:.*\n?', '', report, flags=re.M)
+    result['mediainfo'] = create_paste(report, expire, proxies)
+    if result['mediainfo']:
+        tqdm.write(f"{Fore.GREEN}[+] mediainfo: {result['mediainfo']}{Style.RESET_ALL}")
+    else:
+        tqdm.write(f"{Fore.RED}[!] mediainfo upload failed: {result['filename']}{Style.RESET_ALL}")
+
+
+def format_entry(result, args):
+    """Build the output line in the fixed order LINK - NAME - SIZE - MEDIAINFO."""
+    entry = [result['link']]
+    if args.out_name:
+        entry.append(result['filename'])
+    if args.out_size:
+        entry.append(format_size(os.path.getsize(result['path'])))
+    if args.out_mediainfo and result.get('mediainfo'):
+        entry.append(result['mediainfo'])
+    return ' - '.join(entry)
 
 
 def get_cache_file(proxy_key=None):
@@ -296,31 +401,50 @@ if __name__ == "__main__":
     
     parser.add_argument(
         "path", 
-        help=f"Path to the {Fore.BLUE}file or folder{Style.RESET_ALL} to upload"
+        help="Path to the file or folder to upload"
     )
     parser.add_argument(
         "--log", 
         action="store_true", 
-        help=f"{Fore.GREEN}Save upload links{Style.RESET_ALL} to _links.txt file"
+        help="Save upload links to _links.txt file"
     )
     parser.add_argument(
         "--wait",
         type=int,
         default=5,
-        help=f"Seconds to {Fore.YELLOW}wait between uploads{Style.RESET_ALL} (default: 5)"
+        help="Seconds to wait between uploads (default: 5)"
     )
     parser.add_argument(
         "--proxy",
         nargs='?',
         const='socks5://127.0.0.1:9050',
         default=None,
-        help=f"Use {Fore.MAGENTA}proxy{Style.RESET_ALL} (default if empty: socks5://127.0.0.1:9050, or specify custom proxy URL)"
+        help="Use proxy (default if empty: socks5://127.0.0.1:9050, or specify custom proxy URL)"
     )
     parser.add_argument(
         "--parallel",
         type=int,
         default=1,
-        help=f"Number of {Fore.CYAN}parallel uploads{Style.RESET_ALL} (default: 1)"
+        help="Number of parallel uploads (default: 1)"
+    )
+    parser.add_argument(
+        "--out_name",
+        action='store_true',
+        help="Append the file name to the output links"
+    )
+    parser.add_argument(
+        "--out_size",
+        action='store_true',
+        help="Append the file size to the output links"
+    )
+    parser.add_argument(
+        "--out_mediainfo",
+        nargs='?',
+        const='1month',
+        default=None,
+        choices=MEDIAINFO_EXPIRES,
+        metavar='EXPIRE',
+        help=f"Append a PrivateBin mediainfo link to the output links (optional expire: {'|'.join(MEDIAINFO_EXPIRES)}, default: 1month)"
     )
 
     args = parser.parse_args()
@@ -350,11 +474,13 @@ if __name__ == "__main__":
         result = upload_with_retries_parallel(args.path, 1, 1, proxies, 0, is_parallel=False)
         if result:
             upload_results.append(result)
-            
+            if args.out_mediainfo:
+                attach_mediainfo(result, args.out_mediainfo, proxies)
+
             if single_log_path:
                 try:
                     with open(single_log_path, 'a', encoding='utf-8') as log_file:
-                        log_file.write(f"{result['link']} - {result['filename']} - {format_size(os.path.getsize(result['path']))}\n")
+                        log_file.write(format_entry(result, args) + '\n')
                 except Exception as e:
                     print(f"{Fore.RED}[!] error saving link: {str(e)}{Style.RESET_ALL}")
 
@@ -384,6 +510,11 @@ if __name__ == "__main__":
                     print(f"{Fore.YELLOW}[>] waiting {args.wait}s..{Style.RESET_ALL}")
                     time.sleep(args.wait)
         
+        # Upload the mediainfo reports to PrivateBin
+        if args.out_mediainfo and upload_results:
+            for result in upload_results:
+                attach_mediainfo(result, args.out_mediainfo, proxies)
+
         # Create log file for folder
         if args.log and upload_results:
             folder_path = os.path.normpath(args.path)
@@ -397,7 +528,7 @@ if __name__ == "__main__":
             try:
                 with open(folder_log_path, 'w', encoding='utf-8') as log_file:
                     for result in upload_results:
-                        log_file.write(f"{result['link']} - {result['filename']} - {format_size(os.path.getsize(result['path']))}\n")
+                        log_file.write(format_entry(result, args) + '\n')
                 print(f"{Fore.CYAN}[>] saved {len(upload_results)} links to: {folder_log_path}{Style.RESET_ALL}")
             except Exception as e:
                 print(f"{Fore.RED}[!] error saving links file: {str(e)}{Style.RESET_ALL}")
@@ -410,7 +541,7 @@ if __name__ == "__main__":
     if upload_results:
         print(f"\n{Fore.YELLOW}[>] uploads finished ({len(upload_results)}/{total_files_count}){Style.RESET_ALL}")
         for result in upload_results:
-            print(f"{Fore.GREEN}[+] {result['link']}{Style.RESET_ALL} - {Fore.BLUE}{result['filename']}{Style.RESET_ALL} - {format_size(os.path.getsize(result['path']))}")
+            print(f"{Fore.GREEN}[+] {format_entry(result, args)}{Style.RESET_ALL}")
     else:
         print(f"\n{Fore.RED}[!] no uploads completed successfully{Style.RESET_ALL}")
         sys.exit(1)
